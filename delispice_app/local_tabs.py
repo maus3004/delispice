@@ -17,7 +17,7 @@ import plotly
 import plotly.graph_objects as go
 import plotly.io as pio
 import polars as pl
-from dash import ALL, Input, Output, State, ctx, dcc, html, no_update
+from dash import Input, Output, State, ctx, dcc, html, no_update
 from dash.exceptions import PreventUpdate
 
 from . import data, game_report, mac_tab, pitch_by_pitch, report, usc
@@ -90,41 +90,46 @@ def _pbp_store(rows: pl.DataFrame, height_in: int | None) -> dict | None:
                                       upload=d["Level"].is_null().all(), height_in=height_in)
 
 
-def _pbp_row(p, i, metric, selected):
-    """One log row (app._pbp_row with this tab's id type)."""
+# The log is sent as ONE block of HTML (a dcc.Markdown), not as Dash components. A season's log is ~1,500 pitches,
+# about 7,500 components, and Dash slows down far faster than that grows: drawing it took 5.5 s, and 100-160 s of
+# frozen page when another callback was still running (a retag, 2026-12-07). As HTML it's one component. Rows carry
+# their index in data-i, and assets/usc_pbp.js turns a click into usc-pbp-click.
+def _pbp_row(p, i, metric, selected) -> str:
+    """One log row (app._pbp_row's look), as HTML."""
     tip = " · ".join(b for b in (p["pt"][i], f"{p['balls'][i]}-{p['strikes'][i]}" if p["balls"][i] is not None else "",
                                  pitch_by_pitch.CALLS.get(p["call"][i], p["call"][i] or "")) if b)
-    return html.Button([html.Span(className="pbp-dot", style={"background": p["color"][i]}),
-                        html.Span(pitch_by_pitch.metric_text(p, i, metric), className="pbp-big"),
-                        html.Span(f"#{p['n'][i]}", className="pbp-n")],
-                       id={"type": "usc-pbp-row", "i": i}, n_clicks=0, title=tip,
-                       className="pbp-row sel" if selected else "pbp-row")
+    return (f'<button class="pbp-row{" sel" if selected else ""}" data-i="{i}" title="{escape(tip)}">'
+            f'<span class="pbp-dot" style="background:{escape(str(p["color"][i]))}"></span>'
+            f'<span class="pbp-big">{escape(str(pitch_by_pitch.metric_text(p, i, metric)))}</span>'
+            f'<span class="pbp-n">#{escape(str(p["n"][i]))}</span></button>')
 
 
 def _pbp_log(store, metric, sel_uid):
-    """The whole log (app._pbp_log with this tab's rows)."""
+    """The whole log (app._pbp_log's structure and classes) as one HTML block."""
     p, out = store["p"], []
     for game in store["tree"]:
         if game["title"]:
-            out.append(html.Div(game["title"], className="pbp-game"))
+            out.append(f'<div class="pbp-game">{escape(game["title"])}</div>')
         for s in game["sections"]:
             body = []
             for g in s["groups"]:
                 if g["title"]:
-                    body.append(html.Div([html.Span(g["title"], className="pbp-bat-name"),
-                                          html.Span(g["end"], className="pbp-bat-end")], className="pbp-bat"))
+                    body.append(f'<div class="pbp-bat"><span class="pbp-bat-name">{escape(g["title"])}</span>'
+                                f'<span class="pbp-bat-end">{escape(g["end"] or "")}</span></div>')
                 body += [_pbp_row(p, i, metric, p["uid"][i] == sel_uid) for i in g["idx"]]
             if s["collapsed"]:
-                out.append(html.Details([html.Summary(s["title"], className="pbp-sec"), *body], className="pbp-fold"))
+                out.append(f'<details class="pbp-fold"><summary class="pbp-sec">{escape(s["title"])}</summary>{"".join(body)}</details>')
             else:
-                out += ([html.Div(s["title"], className="pbp-sec")] if s["title"] else []) + body
-    return out
+                out += ([f'<div class="pbp-sec">{escape(s["title"])}</div>'] if s["title"] else []) + body
+    # one line inside one <div>: Markdown passes it through as a single raw HTML block
+    return dcc.Markdown(f'<div class="pbp-html">{"".join(out)}</div>', dangerously_allow_html=True)
 
 
 def _pbp_section(m):
     """Game Reports' pitch-by-pitch layout (app.pbp_section) with usc-pbp-* ids and no retag controls."""
     return html.Div(style={"marginTop": "16px", "fontFamily": m.FONT}, children=[
         dcc.Store(id="usc-pbp-store"), dcc.Store(id="usc-pbp-sel"),
+        dcc.Store(id="usc-pbp-click"),                   # {i, t}: the log row clicked last (set by assets/usc_pbp.js)
         html.Div("Pitch by pitch", style={"fontWeight": 600, "fontSize": "15px", "marginBottom": "6px"}),
         html.Div(style={"display": "flex", "gap": "8px", "flexWrap": "wrap", "alignItems": "flex-start"}, children=[
             html.Div(style={**m._PBP_BOX, "padding": 0, "width": "176px", "flex": "0 0 176px"}, children=[
@@ -265,6 +270,36 @@ def _report_view(m, pitcher: str, rows: pl.DataFrame, export: bool = False) -> t
         m._scroll(_color_rates(m.html_table(ars, title=f"Arsenal · {rows.height:,} pitches", full_width=True, compact=True), ars)),
     ], style={"width": f"{EXPORT_W}px"} if export else {"width": "100%", "maxWidth": f"{EXPORT_W}px", "marginTop": "10px"})
     return [m._player_header(pitcher, []), block], height_in
+
+
+# ── Retag pitches: under the arsenal, folded, not in the PDF. A retag changes this session's rows (usc.retag), so the
+# tables, charts and the PDF follow it; nothing is saved, and Stuff+ doesn't move (the model reads shape, not tags) ──
+def _tag_name(t: str) -> str:
+    return report.PITCH_NAMES.get(t, t)
+
+
+def _retag_section(m):
+    dd = {"fontSize": "12px", "width": "190px"}
+    return html.Details(open=False, style={"margin": "12px 0 4px", "background": "#faf7f7", "border": "1px solid #e2c9cc",
+                                           "padding": "4px 10px", "maxWidth": f"{EXPORT_W}px", "fontFamily": m.FONT}, children=[
+        html.Summary("🏷  Retag pitches", style={"cursor": "pointer", "fontWeight": 600, "fontSize": "13px", "padding": "4px 0"}),
+        html.Div([html.Span("Retag every", style={"fontSize": "12px"}),
+                  dcc.Dropdown(id="usc-retag-from", options=[], placeholder="pitch type…", style=dd),
+                  html.Span("as", style={"fontSize": "12px"}),
+                  dcc.Dropdown(id="usc-retag-to", placeholder="pitch type…", style=dd,
+                               options=[{"label": _tag_name(t), "value": t} for t in m.RETAG_TYPES]),
+                  dcc.RadioItems(id="usc-retag-scope", value="all", inline=True, inputStyle={"marginRight": "4px", "marginLeft": "10px"},
+                                 style={"fontSize": "12px"},
+                                 options=[{"label": "every pitcher", "value": "all"}, {"label": "this pitcher", "value": "one"}]),
+                  html.Button("Retag", id="usc-retag-btn", n_clicks=0, style=m._BTN),
+                  html.Span(id="usc-retag-note", style={"fontSize": "12px", "color": "#666"})], style=m._ROW),
+        html.Div([html.Span(id="usc-retag-info", style={"fontSize": "12px", "color": "#666"}),
+                  html.Button("Undo all retags", id="usc-retag-undo", n_clicks=0, style=m._BTN)], style=m._ROW),
+        html.Div("Retags last for this session only: they change the tables, charts and the PDF here, and are gone when "
+                 "the files or games are loaded again. Stuff+ grades don't change, since the model reads a pitch's shape, "
+                 "not its tag. Retags saved in the Reports tab already apply to database games.",
+                 style={"fontSize": "11px", "color": "#888", "marginBottom": "4px"}),
+    ])
 
 
 # ── Why this grade: one row of the Stuff table, explained (usc.explain builds it; not in the PDF) ─────────
@@ -527,24 +562,41 @@ def panels(m) -> list:
                       dcc.Dropdown(id="usc-team", options=_team_options(), value=usc.TEAM, clearable=False,
                                    style={"width": "320px", "fontSize": "13px"})],
                      style={"display": "flex", "alignItems": "center"}),
-            html.Div([html.Span("Games", style=m.LABEL),
-                      dcc.Dropdown(id="usc-games", options=[], value=[], multi=True, placeholder="Pick one or more games…",
-                                   style={"width": "640px", "fontSize": "13px"})],
+            # The games, picked like the Reports tab: by season(s), or by a date range (one date = that day's games).
+            html.Div([html.Span("Pick by", style=m.LABEL),
+                      dcc.RadioItems(id="usc-db-by", value="season", **radio,
+                                     options=[{"label": "Season", "value": "season"},
+                                              {"label": "Date range", "value": "range"}])],
                      style={"display": "flex", "alignItems": "center", "marginTop": "8px"}),
+            html.Div(id="usc-db-season", style={"display": "flex", "alignItems": "center", "marginTop": "8px"}, children=[
+                html.Span("Season(s)", style=m.LABEL),
+                dcc.Checklist(id="usc-years", options=[], value=[], inline=True,
+                              inputStyle={"marginRight": "4px", "marginLeft": "10px"},
+                              style={"fontFamily": m.FONT, "fontSize": "13px"})]),
+            html.Div(id="usc-db-range", style={"display": "none"}, children=[
+                html.Span("Start", style=m.LABEL), m._date_field("usc-start"),
+                html.Span("End (optional)", style={**m.LABEL, "marginLeft": "16px"}), m._date_field("usc-end")]),
+            dcc.Store(id="usc-games", data=[]),                      # the GameIDs those pick, oldest first
+            html.Div(id="usc-db-status", style={"color": "#666", "fontSize": "12px", "marginTop": "8px",
+                                                "fontFamily": m.FONT}),
         ]),
         # The report (what the PDF will hold): shown once the files are paired.
         html.Div(id="usc-report-wrap", style={"display": "none"}, children=[
             html.Div([html.Span("Pitcher", style=m.LABEL),
                       dcc.Dropdown(id="usc-pitcher", options=[], clearable=False, placeholder="Pick a pitcher…",
                                    style={"width": "320px", "fontSize": "13px"}),
-                      # every pitcher's report (name, line, Stuff + charts, arsenal), one PDF page each
+                      # the PDF: every pitcher's report (name, line, Stuff + charts, arsenal) one page each, or this one's
+                      dcc.RadioItems(id="usc-reports-scope", value="team", **{**radio, "style": {**m._GR_RADIO, "marginLeft": "12px"}},
+                                     options=[{"label": "Entire team", "value": "team"},
+                                              {"label": "This pitcher", "value": "pitcher"}]),
                       html.Button("Generate pitcher reports", id="usc-reports-btn", n_clicks=0,
-                                  style={**m._BTN, "marginLeft": "16px"}),
+                                  style={**m._BTN, "marginLeft": "10px"}),
                       dcc.Loading(html.Div(id="usc-reports-note", style={"fontSize": "12px", "marginLeft": "10px"}),
                                   type="dot"),
                       dcc.Download(id="usc-reports-dl")],
                      style={"display": "flex", "alignItems": "center", "marginTop": "12px"}),
             html.Div(id="usc-report", style={"marginTop": "8px", "fontFamily": m.FONT}),
+            _retag_section(m),                       # under the arsenal; folded, and not in the PDF
             # Stuff+ per pitch, drawn like the velo chart (Game Reports' chart); not in the PDF, like pitch by pitch
             html.Div(m._graph("usc-stuff-dist"), style={**m._ROW_SCROLL, "marginTop": "16px"}),   # under the arsenal
             _why_section(m),
@@ -587,14 +639,43 @@ def panels(m) -> list:
     def cb_usc_source(source):
         return ({"display": "none"}, {}) if source == "data" else ({}, {"display": "none"})
 
-    @m.app.callback(Output("usc-games", "options"), Output("usc-games", "value"), Input("usc-team", "value"))
-    def cb_usc_games(team):
-        return (usc.game_options(team), []) if team else ([], [])
+    @m.app.callback(Output("usc-db-season", "style"), Output("usc-db-range", "style"), Input("usc-db-by", "value"))
+    def cb_usc_db_by(by):
+        row = {"display": "flex", "alignItems": "center", "marginTop": "8px"}
+        return (row, {"display": "none"}) if by == "season" else ({"display": "none"}, row)
+
+    # A new team: its seasons, none checked (a season loads at once when checked), and calendars that open on
+    # its latest game. Days without a game stay selectable, as in the Reports tab.
+    @m.app.callback(Output("usc-years", "options"), Output("usc-years", "value"),
+                    Output("usc-start", "initial_visible_month"), Output("usc-end", "initial_visible_month"),
+                    Input("usc-team", "value"))
+    def cb_usc_years(team):
+        if not team:
+            return [], [], None, None
+        last = usc.team_games(team)["date"].max()
+        return [{"label": y, "value": y} for y in usc.team_seasons(team)], [], last, last
+
+    @m.app.callback(Output("usc-games", "data"), Output("usc-db-status", "children"),
+                    Input("usc-team", "value"), Input("usc-db-by", "value"), Input("usc-years", "value"),
+                    Input("usc-start", "date"), Input("usc-end", "date"), State("usc-games", "data"))
+    def cb_usc_window(team, by, years, start, end, old):
+        """The season(s) or date range -> the team's games in it, and a line saying what that is."""
+        if not team:
+            return [], ""
+        g, why = usc.window_games(team, by, years, (start or "")[:10] or None, (end or "")[:10] or None)
+        ids = g["GameID"].to_list()
+        if why:
+            note = why
+        else:
+            first, last = game_report.fmt_date(g["date"][0][:10]), game_report.fmt_date(g["date"][-1][:10])
+            note = (f"{len(ids)} game{'s' if len(ids) > 1 else ''} · {first}" + (f" to {last}" if last != first else "")
+                    + f" · {data.team_label(team)} pitchers only")
+        return (no_update if ids == (old or []) else ids), note
 
     @m.app.callback(
         Output("usc-key", "data"), Output("usc-result", "children"), Output("usc-dl-btn", "style"),
         Output("usc-pitcher", "options"), Output("usc-pitcher", "value"), Output("usc-report-wrap", "style"),
-        Input("usc-upload", "contents"), Input("usc-games", "value"), Input("usc-source", "value"),
+        Input("usc-upload", "contents"), Input("usc-games", "data"), Input("usc-source", "value"),
         State("usc-upload", "filename"), State("usc-key", "data"),
         State("usc-team", "value"), State("usc-pitcher", "value"), prevent_initial_call=True)
     def cb_usc_build(up_contents, games, source, up_names, old_key, team, old_pitcher):
@@ -626,9 +707,14 @@ def panels(m) -> list:
             except Exception as e:                           # a malformed upload must never break the page
                 errors.append(f"{name}: couldn't read the file ({type(e).__name__}).")
         if source == "data" and games:
+            # Only the chosen team's pitchers: a season brings every opponent's staff too (263 pitchers against
+            # USC's 24 in 2026). An opponent's pitchers are a Team pick away.
             label = {o["value"]: o["label"] for o in usc.game_options(team)}
-            for gid, df in usc.game_rows(games).items():
-                tms[gid], names[gid] = df, label.get(gid, gid)
+            rows = usc.game_rows(games)
+            for gid in (g for g in games if g in rows):     # oldest first, so pitchers list in the order they first threw
+                df = rows[gid].filter(pl.col("PitcherTeam") == team)
+                if df.height:
+                    tms[gid], names[gid] = df, label.get(gid, gid)
         msg = [html.Div(e, style={"color": "#a30000", "fontSize": "12px", "fontFamily": m.FONT}) for e in errors]
         msg += [html.Div(o, style={"color": "#9a5b00", "fontSize": "12px", "fontFamily": m.FONT}) for o in odd]
         if not tms:
@@ -666,6 +752,52 @@ def panels(m) -> list:
         rows = up["df"].filter(pl.col("Pitcher") == pitcher)
         view, height_in = _report_view(m, pitcher, rows)
         return view, _pbp_store(rows, height_in), game_report.stuff_dist_fig(rows, pitcher, report.hand_of(rows))
+
+    @m.app.callback(Output("usc-retag-from", "options"), Output("usc-retag-info", "children"),
+                    Input("usc-key", "data"), Input("usc-pitcher", "value"), Input("usc-retag-scope", "value"))
+    def cb_usc_retag_list(key, pitcher, scope):
+        """The tags there are to retag (this pitcher's, or every pitcher's), with counts, and the retags so far."""
+        up = game_report.get_upload(key)
+        if up is None:
+            return [], ""
+        d = up["df"] if scope == "all" else up["df"].filter(pl.col("Pitcher") == pitcher)
+        tags = d.filter(pl.col("TaggedPitchType").is_not_null())["TaggedPitchType"].value_counts(sort=True)
+        opts = [{"label": f"{_tag_name(t)} · {n:,} pitch{'es' if n != 1 else ''}", "value": t} for t, n in tags.iter_rows()]
+        done = up.get("retags", [])
+        info = ("Retags so far: " + " · ".join(f"{_tag_name(r['src'])} → {_tag_name(r['dst'])} ({r['who'] or 'every pitcher'}, "
+                                               f"{r['n']:,} pitch{'es' if r['n'] != 1 else ''})" for r in done)) if done else "No retags yet."
+        return opts, info
+
+    @m.app.callback(Output("usc-key", "data", allow_duplicate=True), Output("usc-retag-note", "children"),
+                    Output("usc-retag-from", "value"),
+                    Input("usc-retag-btn", "n_clicks"), Input("usc-retag-undo", "n_clicks"),
+                    State("usc-retag-from", "value"), State("usc-retag-to", "value"), State("usc-retag-scope", "value"),
+                    State("usc-pitcher", "value"), State("usc-key", "data"), prevent_initial_call=True)
+    def cb_usc_retag(_n, _undo, src, dst, scope, pitcher, key):
+        """Retag (or undo every retag) in this session's rows, under a new key so everything that reads them redraws.
+        The Why panel's model-space pitches are kept (they don't depend on tags); its per-row answers are dropped."""
+        up = game_report.get_upload(key)
+        if up is None:
+            raise PreventUpdate
+        tag0 = up.get("tag0", up["df"]["TaggedPitchType"])          # the tags as loaded, row for row
+        if ctx.triggered_id == "usc-retag-undo":
+            if not up.get("retags"):
+                return no_update, "Nothing to undo.", no_update
+            df, retags, note = up["df"].with_columns(tag0.alias("TaggedPitchType")), [], "Every retag undone."
+        else:
+            if not src or not dst or src == dst:
+                return no_update, "Pick the pitch type to retag and what it becomes.", no_update
+            who = pitcher if scope == "one" else None
+            if scope == "one" and not pitcher:
+                return no_update, "Pick a pitcher first.", no_update
+            df, n = usc.retag(up["df"], src, dst, who)
+            if not n:
+                return no_update, "No pitches to retag.", no_update
+            retags = [*up.get("retags", []), {"src": src, "dst": dst, "who": who, "n": n}]
+            note = f"Retagged {n:,} {_tag_name(src)} as {_tag_name(dst)}."
+        why = {k: v for k, v in up.get("why", {}).items() if not (isinstance(k, tuple) and isinstance(k[0], str))}
+        new = game_report.put_upload({**up, "df": df, "why": why, "retags": retags, "tag0": tag0}, replaces=key)
+        return new, note, None
 
     @m.app.callback(Output("usc-why-pitch", "options"), Output("usc-why-pitch", "value"),
                     Input("usc-pitcher", "value"), Input("usc-key", "data"), State("usc-why-pitch", "value"))
@@ -752,31 +884,40 @@ def panels(m) -> list:
         return _why_grid_fig(g), note, {}
 
     @m.app.callback(Output("usc-reports-note", "children"), Output("usc-reports-dl", "data"),
-                    Input("usc-reports-btn", "n_clicks"), State("usc-key", "data"), prevent_initial_call=True)
-    def cb_usc_reports(_n, key):
-        """Every pitcher's report (name, line, Stuff + charts, arsenal; no pitch by pitch), one 17 x 11 in
-        landscape page each, in the dropdown's order, as one PDF. In a browser (the site, or browser mode) it
-        downloads. The desktop window (pywebview) ignores downloads, so there the app saves it to ~/Downloads
-        on this Mac and opens it in Preview."""
+                    Input("usc-reports-btn", "n_clicks"), State("usc-key", "data"), State("usc-reports-scope", "value"),
+                    State("usc-pitcher", "value"), prevent_initial_call=True)
+    def cb_usc_reports(_n, key, scope, pitcher):
+        """The pitcher reports PDF (name, line, Stuff + charts, arsenal; no pitch by pitch), one 17 x 11 in landscape
+        page per pitcher: the entire team's (every pitcher in the dropdown, in its order; the default) or only the
+        chosen pitcher's. In a browser (the site, or browser mode) it downloads. The desktop window (pywebview)
+        ignores downloads, so there the app saves it to ~/Downloads on this Mac and opens it in Preview."""
         up = game_report.get_upload(key)
         if up is None:
             return html.Span("Load the files first.", style={"color": "#a30000"}), no_update
         df = up["df"]
+        if scope == "pitcher":
+            if not pitcher:
+                return html.Span("Pick a pitcher first.", style={"color": "#a30000"}), no_update
+            df = df.filter(pl.col("Pitcher") == pitcher)
         pitchers = [o["value"] for o in _pitcher_options(df)]
         views = [_report_view(m, p, df.filter(pl.col("Pitcher") == p), export=True)[0] for p in pitchers]
         try:
             pdf = usc.render(_export_page(m, views))
         except Exception as e:                       # no Chrome on this machine, or it failed
             return html.Span(f"Couldn't make the PDF ({e}).", style={"color": "#a30000"}), no_update
-        day = (df["Date"].drop_nulls().mode().to_list() or [""])[0][:10]
-        name = f"USC_pitcher_reports_{day}".rstrip("_")
+        dates = df["Date"].drop_nulls().str.slice(0, 10)
+        first, last = (dates.min(), dates.max()) if dates.len() else ("", "")
+        day = first if first == last else f"{first}_to_{last}"      # a season or a range names its span
+        who = re.sub(r"\W+", "_", pitcher).strip("_") if scope == "pitcher" else ""
+        name = (f"USC_{who}_report_{day}" if who else f"USC_pitcher_reports_{day}").rstrip("_")
+        what = "1 pitcher report" if len(pitchers) == 1 else f"{len(pitchers)} pitcher reports"
         if not DESKTOP:
-            return (html.Span(f"Downloaded {len(pitchers)} pitcher reports ({name}.pdf).", style={"color": "#2e6b3a"}),
+            return (html.Span(f"Downloaded {what} ({name}.pdf).", style={"color": "#2e6b3a"}),
                     dcc.send_bytes(pdf, f"{name}.pdf"))
         path = _free_path(Path.home() / "Downloads", name, ".pdf")
         path.write_bytes(pdf)
         subprocess.run(["open", str(path)], check=False)          # shows it in Preview
-        return (html.Span(f"Saved {len(pitchers)} pitcher reports to ~/Downloads/{path.name} (opened in Preview).",
+        return (html.Span(f"Saved {what} to ~/Downloads/{path.name} (opened in Preview).",
                           style={"color": "#2e6b3a"}), no_update)
 
     @m.app.callback(Output("usc-pbp-log", "children"), Output("usc-pbp-sel", "data", allow_duplicate=True),
@@ -792,16 +933,13 @@ def panels(m) -> list:
         return _pbp_log(store, metric or "velo", sel), sel
 
     @m.app.callback(Output("usc-pbp-sel", "data", allow_duplicate=True),
-                    Output({"type": "usc-pbp-row", "i": ALL}, "className"),
-                    Input({"type": "usc-pbp-row", "i": ALL}, "n_clicks"), State("usc-pbp-store", "data"),
-                    prevent_initial_call=True)
-    def cb_usc_pbp_click(_clicks, store):
-        """A click selects that pitch and moves the highlight; rows just drawn (n_clicks 0) don't count."""
-        t = ctx.triggered_id
-        if not isinstance(t, dict) or not store or not any(c.get("value") for c in ctx.triggered):
+                    Input("usc-pbp-click", "data"), State("usc-pbp-store", "data"), prevent_initial_call=True)
+    def cb_usc_pbp_click(click, store):
+        """A click on a log row selects that pitch. The highlight already moved in the browser (assets/usc_pbp.js)."""
+        i = (click or {}).get("i")
+        if not store or not isinstance(i, int) or not 0 <= i < len(store["p"]["uid"]):
             raise PreventUpdate
-        i = t["i"]
-        return store["p"]["uid"][i], ["pbp-row sel" if o["id"]["i"] == i else "pbp-row" for o in ctx.outputs_list[1]]
+        return store["p"]["uid"][i]
 
     @m.app.callback(Output("usc-pbp-release", "figure"), Output("usc-pbp-move", "figure"),
                     Output("usc-pbp-loc", "figure"), Output("usc-pbp-tilt", "figure"),

@@ -438,6 +438,32 @@ def game_options(team: str) -> list[dict]:
     return out
 
 
+def team_seasons(team: str) -> list[str]:
+    """The seasons this team has served games in, newest first."""
+    return sorted({d[:4] for d in team_games(team)["date"].drop_nulls()}, reverse=True)
+
+
+def window_games(team: str, by: str, years: list[str] | None = None, start: str | None = None,
+                 end: str | None = None) -> tuple[pl.DataFrame, str]:
+    """The team's games, picked like the Reports tab: ``by`` "season" takes every game in the checked seasons;
+    "range" takes the games that started from ``start`` to ``end`` (ISO dates; no end = that one day).
+    -> (those rows of team_games, oldest first; why nothing was picked, or '')."""
+    g = team_games(team).filter(pl.col("date").is_not_null())
+    if by == "season":
+        if not years:
+            return g.clear(), "Pick a season (or several)."
+        g = g.filter(pl.col("date").str.slice(0, 4).is_in(list(years)))
+    else:
+        if not start:
+            return g.clear(), "Pick a Start date (add an End date for a range)."
+        end = end or start
+        if end < start:
+            return g.clear(), "The End date is before the Start date."
+        g = g.filter(pl.col("date").str.slice(0, 10).is_between(pl.lit(start), pl.lit(end)))
+    g = g.sort("date", "GameID")
+    return g, ("" if g.height else "No games in that window.")
+
+
 def game_rows(game_ids: list[str]) -> dict[str, pl.DataFrame]:
     """Each chosen game's served rows, in the file's pitch order, scored like Game Reports' rows
     (retags, xRV, RV, Stuff+)."""
@@ -679,6 +705,14 @@ def why_pitches(sources: list[pl.DataFrame], pitcher: str, memo: dict) -> pl.Dat
         return None
     P = pl.concat(parts, how="vertical_relaxed").unique(subset=["PitchUID"], keep="first").with_columns(_why_role())
     return P.join(model.grade(P).select("PitchUID", *data.STUFF_COLS), on="PitchUID", how="left")
+
+
+def retag(df: pl.DataFrame, src: str, dst: str, pitcher: str | None = None) -> tuple[pl.DataFrame, int]:
+    """The session's rows with every pitch tagged ``src`` (``pitcher``'s, or everyone's when None) tagged ``dst``
+    instead -> (rows, how many changed). Stuff+ doesn't move: the model grades a pitch's shape, not its tag."""
+    hit = (pl.col("TaggedPitchType") == src) & ((pl.col("Pitcher") == pitcher) if pitcher else pl.lit(True))
+    n = int(df.select(hit.fill_null(False).sum()).item())
+    return df.with_columns(pl.when(hit).then(pl.lit(dst)).otherwise(pl.col("TaggedPitchType")).alias("TaggedPitchType")), n
 
 
 def why_options(rows: pl.DataFrame) -> list[dict]:

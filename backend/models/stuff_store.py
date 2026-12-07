@@ -1,4 +1,5 @@
-"""Artifact store + CLI for Stuff+ (``stuff_v1.py``, now v1.1), the same split as ``eye_store``/``eye_v1``.
+"""Artifact store + CLI for Stuff+ (``stuff_v1.py``, now v1.2: v1.1 + a pitcher-hand input), the same split as
+``eye_store``/``eye_v1``.
 
 One model covers all of D1 (trained on 2022-26 pooled, not per season), and it is retrained ONCE A
 SEASON with a version bump (PR3). The Stuff+ scale is frozen inside it, so grades don't move between

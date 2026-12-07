@@ -729,7 +729,7 @@ def _why_pieces(x: pl.DataFrame, g: str, hand: str) -> dict:
     V0 = model._value(wb, fb, vb)
     n, K = x.height, len(model.points)
     whiff, foul, contact, rel, by = np.zeros(n), np.zeros(n), np.zeros(n), np.zeros((n, K)), np.zeros((n, K))
-    for a, m_, (pw, pf, pv) in model._pieces(g, x, model.points):
+    for a, m_, (pw, pf, pv) in model._pieces(g, x, model.points, hand):
         V1, V2, V3 = model._value(pw, fb, vb), model._value(pw, pf, vb), model._value(pw, pf, pv)
         whiff[a:a + m_] = pts * np.einsum("nkc,kc->n", V1 - V0, J)
         foul[a:a + m_] = pts * np.einsum("nkc,kc->n", V2 - V1, J)

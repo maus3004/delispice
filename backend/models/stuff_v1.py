@@ -1,4 +1,14 @@
-"""Stuff+ v1.1, the production model (Model 2: probability pieces). What a pitch's SHAPE is worth.
+"""Stuff+ v1.2, the production model (Model 2: probability pieces). What a pitch's SHAPE is worth.
+
+**v1.2** (2026-12, ``backend/research/stuff_model/lhp_bias.md``, decisions LH1-LH4 in ``stuff_decisions.md`` §9):
+one input more, ``lhp`` (1 = left-handed pitcher), in all nine pieces and in stage 1 (so the hitter skills stop
+absorbing it). v1.1 mirrored every lefty pitch into a righty's frame and had only the same/opposite flag, so
+"RHP vs RHB" and "LHP vs LHB" were one matchup, and so were "RHP vs LHB" and "LHP vs RHB". Righties throw most
+swings in both, so the fit was a righty fit: held out by pitcher, lefties beat their v1.1 grades by +7.0 (FB)
+and +5.8 (BB) Stuff+ points and righties trailed by 2.5 / 1.8, most of it lefty vs lefty. Given ``same``, the
+pitcher's hand is the same bit as the batter's side, so one flag completes the four matchups. A pitch is
+graded at its own pitcher's hand (LH1); ``_pieces`` reads it from ``PitcherThrows``, so a caller's frame
+needs no new column. Everything else is v1.1.
 
 **v1.1** (2026-11, ``backend/research/stuff_model/p4_stuff.md``, evidence in ``stuff_v1_1_skills.ipynb``
 and ``stuff_v1_1_p4view.ipynb``): three hitter skills replace ``hitter_oe``, and every pitch has two views.
@@ -40,7 +50,7 @@ pieces in one at a time along the chain, against the group's average pieces.
 **Platoon splits** (``*_rhb`` / ``*_lhb``): the same four grades with the weights restricted to one
 batter side, on the same frozen scale, so a vs-RHB 110 and a blended 110 mean the same thing. The model's
 batter feature is same/opposite hand, so vs RHB is the same-hand half for a RHP and the opposite-hand half
-for a LHP. The blended grade is the weighted mix of the two.
+for a LHP (v1.2's ``lhp`` lets the two hands' halves differ). The blended grade is the weighted mix of the two.
 
 **Inputs a grade needs:** shape only (velo, IVB/HB or acceleration, spin, release height/side) plus the
 pitcher's FB_1 that outing for the differentials. The outing's real counts, batters and results don't
@@ -65,7 +75,7 @@ from pipeline_v2 import config
 
 PIPELINE = config.PITCHES_DIR
 LEVEL = "D1"
-MODEL_VERSION = "v1.1"
+MODEL_VERSION = "v1.2"
 GROUPS = ["FB", "BB", "OS"]
 PIECES = ["whiff", "foul", "contact"]
 SWING_CALLS = ["StrikeSwinging", "InPlay", "FoulBall", "FoulBallFieldable", "FoulBallNotFieldable"]
@@ -76,14 +86,20 @@ RAW = {"movement": ["RelSpeed", "IVB", "HB", "SpinRate", "RelHeight", "RelSideM"
        "acceleration": ["RelSpeed", "acc_v", "acc_h", "SpinRate", "RelHeight", "RelSideM"]}
 DIFFS = ["dVelo", "dHB", "dIVB"]
 SKILL_COLS = ["whiff_skill", "foul_skill", "contact_skill"]                 # v1.1: in place of hitter_oe (P4S4)
-CONTEXT = ["Balls", "Strikes", "same", *SKILL_COLS]
+HAND = "lhp"                                                                 # v1.2 (LH1): 1 = left-handed pitcher
+CONTEXT = ["Balls", "Strikes", "same", HAND, *SKILL_COLS]
 RUN_BY_GROUP = {"FB": "movement", "BB": "acceleration", "OS": "movement"}      # PR1
 SHAPE_ALL = sorted(set(RAW["movement"]) | set(RAW["acceleration"]))
-STAGE1_FEATS = RAW["movement"] + DIFFS + ["Balls", "Strikes", "same"]         # no hitter feature (C3)
+STAGE1_FEATS = RAW["movement"] + DIFFS + ["Balls", "Strikes", "same", HAND]   # no hitter feature (C3); hand since v1.2
 
 
 def feats_for(group: str) -> list[str]:
     return RAW[RUN_BY_GROUP[group]] + DIFFS + CONTEXT
+
+
+def lhp_flag() -> pl.Expr:
+    """``lhp`` from ``PitcherThrows``: 1 for a left-hander, 0 otherwise. Grading only sees Right/Left (``can_grade``)."""
+    return (pl.col("PitcherThrows") == "Left").cast(pl.Int8).alias(HAND)
 
 
 # The grading contexts: 12 counts x (same-hand, opposite-hand) batter.
@@ -340,8 +356,8 @@ def add_labels(raw: pl.DataFrame, templates=None, n_jobs: int = -1) -> tuple[pl.
 # ── Features (F1-F7) ─────────────────────────────────────────────────────────────────────────────
 def add_features(df: pl.DataFrame) -> pl.DataFrame:
     """Mirrored shape (+ = arm side for both hands), spin-induced acceleration (ft/s²), the FB_1
-    reference per outing shrunk toward the season, the differentials, and the same-hand flag. Adds
-    ``gradeable``: has a group and every raw-shape number."""
+    reference per outing shrunk toward the season, the differentials, the same-hand flag and (v1.2) the
+    pitcher-hand flag. Adds ``gradeable``: has a group and every raw-shape number."""
     lhp = pl.col("PitcherThrows") == "Left"
     df = df.with_columns(
         HB=pl.when(lhp).then(-pl.col("HorzBreak")).otherwise(pl.col("HorzBreak")),
@@ -350,7 +366,8 @@ def add_features(df: pl.DataFrame) -> pl.DataFrame:
         acc_h=pl.when(lhp).then(pl.col("ax0")).otherwise(-pl.col("ax0")),
         acc_v=pl.col("az0") + 32.174,
         same=pl.when(pl.col("BatterSide").is_in(["Right", "Left"]))
-               .then((pl.col("PitcherThrows") == pl.col("BatterSide")).cast(pl.Int8)))
+               .then((pl.col("PitcherThrows") == pl.col("BatterSide")).cast(pl.Int8)),
+        **{HAND: lhp_flag()})
     ref = ["RelSpeed", "HB", "IVB"]
     fb1 = df.filter(pl.col("retag").is_in(["Fastball_1", "Fastball"]))
     out_ref = fb1.group_by("pid", "Year", "GameID").agg(n_ref=pl.len(), *[pl.col(c).mean().alias(f"o_{c}") for c in ref])
@@ -551,14 +568,17 @@ class StuffModel:
         self.templates = None
         self.pid_map = None         # PitcherId -> pid of the training merge (re-scores reuse it)
 
-    def _pieces(self, g: str, d: pl.DataFrame, points: np.ndarray):
+    def _pieces(self, g: str, d: pl.DataFrame, points: np.ndarray, hand: str | None = None):
         """The three pieces for a block of one group's pitches at every (hitter point, context): arrays of
         shape (pitches, points, 24). Each predict call is at most CHUNK x 24 rows, whatever the number of
-        points, so memory doesn't grow with them."""
+        points, so memory doesn't grow with them. The pitcher-hand input is ``hand`` for the whole block when
+        given, else each row's ``PitcherThrows`` (never a caller's own ``lhp`` column)."""
         feats = feats_for(g)
         K, nc = len(points), len(CTX)
         lit = ("Balls", "Strikes", "same", *SKILL_COLS)
-        base = d.select([pl.lit(0.0).alias(c) if c in lit else pl.col(c) for c in feats]).to_numpy().astype(np.float32)
+        flag = pl.lit(float(hand == "Left")) if hand is not None else lhp_flag()
+        base = d.select([pl.lit(0.0).alias(c) if c in lit else flag.cast(pl.Float64).alias(c) if c == HAND else pl.col(c)
+                         for c in feats]).to_numpy().astype(np.float32)
         ci, hi = [feats.index(c) for c in ("Balls", "Strikes", "same")], [feats.index(c) for c in SKILL_COLS]
         ctx_k = np.tile(np.array(CTX, dtype=np.float32), (K, 1))                 # point 0's 24 contexts, then point 1's, ...
         pts_k = np.repeat(np.asarray(points, dtype=np.float32), nc, axis=0)
@@ -577,8 +597,9 @@ class StuffModel:
         return w * WP + (1 - w) * (f * FP + (1 - f) * (v - SH))
 
     def set_average_pieces(self, P: pl.DataFrame, n_sample: int = AVG_SAMPLE):
-        """Each group's average pieces at every (point, context), the run breakdown's baseline."""
-        P = P.select("group", *SHAPE_ALL, *DIFFS)
+        """Each group's average pieces at every (point, context), the run breakdown's baseline: a sample of the
+        group's pitches, each at its own pitcher's hand (one baseline for both hands)."""
+        P = P.select("group", "PitcherThrows", *SHAPE_ALL, *DIFFS)
         for g in GROUPS:
             d = P.filter(pl.col("group") == g)
             d = d.sample(min(n_sample, d.height), seed=SEED)
@@ -620,7 +641,7 @@ class StuffModel:
             if breakdown:
                 wb, fb, vb = self.avg_pieces[g]
                 V0 = self._value(wb, fb, vb)
-            for a, n, (pw, pf, pv) in self._pieces(g, d, points):
+            for a, n, (pw, pf, pv) in self._pieces(g, d, points, hand):
                 V = self._value(pw, pf, pv)
                 sl = idx[a:a + n]
                 for (v, s), Jw in J.items():
@@ -802,7 +823,7 @@ def _log(msg, t0):
 
 # Training swings keep only what the fits, the skills and the mixes read (memory).
 TRAIN_COLS = ["PitchUID", "pid", "Year", "GameID", "BatterId", "group", "PitcherThrows",
-              *SHAPE_ALL, *DIFFS, "Balls", "Strikes", "same", "y", "is_whiff", "is_foul", "contact_value"]
+              *SHAPE_ALL, *DIFFS, "Balls", "Strikes", "same", HAND, "y", "is_whiff", "is_foul", "contact_value"]
 
 
 def _mix(train: pl.DataFrame, keep: pl.Expr) -> np.ndarray:
